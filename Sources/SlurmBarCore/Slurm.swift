@@ -187,12 +187,13 @@ enum SlurmParser {
         var jobs: [SlurmJob] = []
         for line in (jobStatus == 0 ? Array(lines[(jobsIndex + 2)..<(lines.count - 2)]) : []) {
             let fields = try fields(line, count: 7)
-            let names = fields[1].split(separator: ",", omittingEmptySubsequences: false)
-            guard !fields[0].isEmpty, !names.isEmpty, names.allSatisfy({ !$0.isEmpty }),
+            // LRZ AI Systems reports some pending jobs with a trailing comma ("gpu,"); ignore empty entries.
+            let names = fields[1].split(separator: ",").map(String.init)
+            guard !fields[0].isEmpty, !names.isEmpty,
                   let ownerUID = UInt32(fields[6]) else {
                 throw SlurmError.invalidOutput("job identifier, partition, or owner missing or invalid")
             }
-            let requestedPartitions = Set(names.map(String.init))
+            let requestedPartitions = Set(names)
             let isPending = fields[3].uppercased() == "PENDING"
             if isPending {
                 for name in requestedPartitions { pendingCounts[name, default: 0] += 1 }
@@ -203,7 +204,7 @@ enum SlurmParser {
             let start = fields[5]
             let expected = isPending &&
                 !["unknown", "n/a", "none", "(null)"].contains(start.lowercased()) ? start : ""
-            jobs.append(SlurmJob(id: fields[0], partition: fields[1], name: fields[2], state: fields[3],
+            jobs.append(SlurmJob(id: fields[0], partition: names.joined(separator: ","), name: fields[2], state: fields[3],
                                  reason: fields[4], expectedStart: expected))
         }
         let snapshots = partitions.keys.sorted().filter { selection.isEmpty || selection.contains($0) }.map { name in
