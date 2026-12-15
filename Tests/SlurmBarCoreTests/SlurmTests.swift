@@ -96,13 +96,15 @@ final class SlurmTests: XCTestCase {
     }
 
     func testInvalidJobOwnersAndPartitionsAreRejected() {
-        for job in ["1|cpu,,debug|name|PENDING|Priority|Unknown|1000",
+        for job in ["1|,|name|PENDING|Priority|Unknown|1000",
                     "1|cpu|name|PENDING|Priority|Unknown|not-a-uid",
                     "1|cpu|name|PENDING|Priority|Unknown|",
                     "1|cpu|name|PENDING|Priority|Unknown"] {
             XCTAssertThrowsError(try SlurmParser.parse(frame(nodes: "", jobs: job)))
         }
         XCTAssertThrowsError(try SlurmParser.parse(frame(nodes: "", uid: "")))
+        // LRZ AI Systems reports some pending jobs with a trailing comma.
+        XCTAssertEqual(try SlurmParser.parse(frame(nodes: "", jobs: "1|gpu,|name|PENDING|Priority|Unknown|1000")).jobs.map(\.partition), ["gpu"])
     }
 
     func testMalformedDataCannotShowMisleadingOccupancy() {
