@@ -127,31 +127,44 @@ enum SlurmParser {
     static let userPrefix = "__SLURMBAR_USER_V1__:"
     static let endMarker = "__SLURMBAR_END_V1__"
     static let jobStatusPrefix = "__SLURMBAR_JOB_STATUS_V1__:"
+    /// Followed by a fresh random tag that starts every squeue record and precedes its job name. Slurm limits
+    /// job names only by length and squeue prints them and pending reasons raw, so no fixed delimiter or line
+    /// break is safe there, and other users could otherwise forge records. Job IDs, partitions (checked
+    /// against existing ones), states, start times, and UIDs are Slurm-formatted and keep the cheaper "|".
+    static let tagPrefix = "__SLURMBAR_TAG_V1__:"
     static let command = "/bin/sh -c '" + script.replacingOccurrences(of: "'", with: "'\\''") + "'"
     private static let script = """
     LC_ALL=C; export LC_ALL
     SLURM_TIME_FORMAT=standard; export SLURM_TIME_FORMAT
     slurmbar_uid=$(/usr/bin/id -u) || exit $?
+    slurmbar_tag=$(/usr/bin/od -An -N8 -tx1 /dev/urandom | /usr/bin/tr -d ' \\n') || exit $?
     printf '%s\\n' '__SLURMBAR_NODES_V1__'
     sinfo --local --hide --Node --exact --noheader --format='%R|%N|%T|%C|%i|%a' || exit $?
     printf '%s\\n' '__SLURMBAR_JOBS_V1__'
     printf '__SLURMBAR_USER_V1__:%s\\n' "$slurmbar_uid"
-    squeue --local --start --states=all --noheader --format='%i|%P|%j|%T|%R|%S|%U'
+    printf '__SLURMBAR_TAG_V1__:%s\\n' "$slurmbar_tag"
+    t=$slurmbar_tag
+    squeue --local --start --states=all --noheader --format="$t%i|%P|%T|%S|%U|%R$t%j"
     printf '__SLURMBAR_JOB_STATUS_V1__:%s\\n' "$?"
     printf '%s\\n' '__SLURMBAR_END_V1__'
     """
 
     static func parse(_ output: String, selectedPartitions: [String] = [], stderr: String = "") throws -> ClusterSnapshot {
         guard output.utf8.count <= 8_388_608 else { throw SlurmError.invalidOutput("response exceeds 8 MiB") }
-        let lines = output.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        // Split bytes, not Characters: a name ending in "\r" must not merge with the next record's "\n".
+        let lines = output.utf8.split(separator: UInt8(ascii: "\n")).map { String(decoding: $0, as: UTF8.self) }
         guard lines.count >= 5, lines.count <= 100_005, lines.first == nodeMarker, lines.last == endMarker,
-              let jobsIndex = lines.firstIndex(of: jobMarker), jobsIndex < lines.count - 3,
+              // sinfo prints only administrator-defined names, so the first marker is ours; later
+              // copies can only come from job names and are left to the tagged records below.
+              let jobsIndex = lines.firstIndex(of: jobMarker), jobsIndex < lines.count - 4,
               lines[jobsIndex + 1].hasPrefix(userPrefix),
               let currentUID = UInt32(lines[jobsIndex + 1].dropFirst(userPrefix.count)),
+              lines[jobsIndex + 2].hasPrefix(tagPrefix),
+              case let tag = String(lines[jobsIndex + 2].dropFirst(tagPrefix.count)),
+              tag.utf8.count == 16, tag.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               lines[lines.count - 2].hasPrefix(jobStatusPrefix),
               let jobStatus = Int(lines[lines.count - 2].dropFirst(jobStatusPrefix.count)),
-              (0...255).contains(jobStatus),
-              lines.filter({ $0 == jobMarker }).count == 1 else {
+              (0...255).contains(jobStatus) else {
             throw SlurmError.invalidOutput("missing framing, unexpected login output, or too many records")
         }
         var partitions: [String: [String: SlurmNode]] = [:]
@@ -185,8 +198,8 @@ enum SlurmParser {
         let selection = Set(selectedPartitions)
         var pendingCounts: [String: Int] = [:]
         var jobs: [SlurmJob] = []
-        for line in (jobStatus == 0 ? Array(lines[(jobsIndex + 2)..<(lines.count - 2)]) : []) {
-            let fields = try fields(line, count: 7)
+        for record in (jobStatus == 0 ? try records(lines[(jobsIndex + 3)..<(lines.count - 2)], tag: tag) : []) {
+            let fields = try jobFields(record, tag: tag)
             // LRZ AI Systems reports some pending jobs with a trailing comma ("gpu,"); ignore empty entries.
             let names = fields[1].split(separator: ",").map(String.init)
             guard !fields[0].isEmpty, !names.isEmpty,
@@ -217,13 +230,61 @@ enum SlurmParser {
                                jobsWarning: warning, pendingWarning: pendingWarning)
     }
 
+    /// Every record starts with the tag; a line without it continues the previous record's free text.
+    /// Matching is on bytes so a leading combining mark in a name cannot fuse with the tag.
+    private static func records(_ lines: ArraySlice<String>, tag: String) throws -> [[UInt8]] {
+        var records: [[UInt8]] = []
+        for line in lines {
+            if line.utf8.starts(with: tag.utf8) {
+                records.append(Array(line.utf8.dropFirst(tag.utf8.count)))
+            } else if let last = records.indices.last {
+                records[last] += [UInt8(ascii: "\n")] + Array(line.utf8)
+            } else {
+                throw SlurmError.invalidOutput("queue record without its tag")
+            }
+        }
+        return records
+    }
+
+    /// Returns fields in %i, %P, %j, %T, %R, %S, %U order from "%i|%P|%T|%S|%U|%R<tag>%j". The reason may
+    /// contain "|" because it is the remainder; control characters in reason and name are shown as spaces.
+    private static func jobFields(_ record: [UInt8], tag: String) throws -> [String] {
+        let tagBytes = Array(tag.utf8)
+        var hits: [Int] = []
+        var index = 0
+        while index + tagBytes.count <= record.count {
+            if record[index..<(index + tagBytes.count)].elementsEqual(tagBytes) {
+                hits.append(index)
+                index += tagBytes.count
+            } else {
+                index += 1
+            }
+        }
+        guard record.count <= 16_384, hits.count == 1 else {
+            throw SlurmError.invalidOutput("oversized or incomplete queue record")
+        }
+        let head = record[..<hits[0]].split(separator: UInt8(ascii: "|"), maxSplits: 5, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
+        guard head.count == 6 else { throw SlurmError.invalidOutput("incomplete queue record") }
+        func isControl(_ scalar: Unicode.Scalar) -> Bool { CharacterSet.controlCharacters.contains(scalar) }
+        guard !head[..<5].contains(where: { $0.unicodeScalars.contains(where: isControl) }) else {
+            throw SlurmError.invalidOutput("control character in a queue record")
+        }
+        func display(_ text: String) -> String {
+            String(String.UnicodeScalarView(text.unicodeScalars.map { isControl($0) ? " " : $0 }))
+        }
+        let name = String(decoding: record[(hits[0] + tagBytes.count)...], as: UTF8.self)
+        return [head[0], head[1], display(name), head[2], display(head[5]), head[3], head[4]]
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
     private static func fields(_ line: String, count: Int) throws -> [String] {
         guard line.utf8.count <= 16_384,
               !line.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw SlurmError.invalidOutput("oversized record or control character")
         }
         let result = line.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard result.count == count else { throw SlurmError.invalidOutput("unexpected field count (names containing | are unsupported)") }
+        guard result.count == count else { throw SlurmError.invalidOutput("unexpected field count in a node record") }
         return result
     }
 }
