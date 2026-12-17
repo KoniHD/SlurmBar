@@ -30,3 +30,17 @@ struct SettingsWindowTests {
         #expect(!FullScreenDetector.isFullScreen(windows: windows, screen: screen, excludingPID: 1))
     }
 }
+
+@MainActor
+struct SettingsWindowBehaviorTests {
+    @Test func behaviorFollowsActiveSpaceAndShowsOverFullScreen() {
+        let behavior = SettingsWindowController.collectionBehavior(from: [.fullScreenPrimary, .canJoinAllSpaces, .managed])
+        #expect(behavior == [.moveToActiveSpace, .fullScreenAuxiliary, .managed])
+    }
+
+    @Test func configuredBehaviorIsStable() {
+        // A second pass must produce no change, so the window is never reassigned and re-centered.
+        let once = SettingsWindowController.collectionBehavior(from: [.managed])
+        #expect(SettingsWindowController.collectionBehavior(from: once) == once)
+    }
+}

@@ -55,8 +55,8 @@ final class SettingsWindowController {
     }
 
     func attach(_ window: NSWindow) {
-        configure(window)
         guard window !== self.window else { return }
+        configure(window)
         observers.forEach(NotificationCenter.default.removeObserver)
         self.window = window
         let center = NotificationCenter.default
@@ -70,9 +70,17 @@ final class SettingsWindowController {
         ]
     }
 
+    /// Spaces behavior for Settings: follow the active Space and allow showing over full-screen apps.
+    static func collectionBehavior(from current: NSWindow.CollectionBehavior) -> NSWindow.CollectionBehavior {
+        current.subtracting([.fullScreenPrimary, .fullScreenNone, .canJoinAllSpaces])
+            .union([.moveToActiveSpace, .fullScreenAuxiliary])
+    }
+
     private func configure(_ window: NSWindow) {
-        window.collectionBehavior.remove([.fullScreenPrimary, .fullScreenNone, .canJoinAllSpaces])
-        window.collectionBehavior.insert([.moveToActiveSpace, .fullScreenAuxiliary])
+        // Assign only on a real change: reassigning it on every SwiftUI update
+        // is what snapped Settings back to its default centered position.
+        let behavior = Self.collectionBehavior(from: window.collectionBehavior)
+        if window.collectionBehavior != behavior { window.collectionBehavior = behavior }
     }
 
     private func focusMayHaveLeft() {
@@ -97,8 +105,8 @@ struct SettingsWindowAccessor: NSViewRepresentable {
     }
 
     func updateNSView(_ view: AccessorView, context: Context) {
+        // Runs on every SwiftUI update; the window is attached once in viewDidMoveToWindow.
         view.controller = controller
-        if let window = view.window { controller.attach(window) }
     }
 
     final class AccessorView: NSView {
